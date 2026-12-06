@@ -3783,11 +3783,13 @@ body {{
     font-weight: 800;
 }}
 
-.phone-input {{
-    min-height: 52px;
-    height: 52px;
+.comment-box.phone-input {{
+    min-height: 52px !important;
+    height: 52px !important;
+    max-height: 52px;
     resize: none;
     box-sizing: border-box;
+    padding: 0 12px;
 }}
 
 .comment-box {{
