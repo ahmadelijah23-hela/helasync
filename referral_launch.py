@@ -2585,7 +2585,7 @@ def render_smart_app(
                 >
 
                 <label class="form-label" for="patientPhone">Patient phone number (from chart)</label>
-                <input id="patientPhone" name="patient_phone" type="tel" class="comment-box" autocomplete="tel" required value="{esc(chart_phone)}" placeholder="No phone number in chart — enter one">
+                <input id="patientPhone" name="patient_phone" type="tel" class="comment-box phone-input" autocomplete="tel" required value="{esc(chart_phone)}" placeholder="No phone number in chart — enter one">
                 <p class="field-hint">Prefilled from the patient chart when available. Edit this field if the number is outdated or incorrect.</p>
 
                 <input type="hidden" name="patient_expressed_interest" value="true">
@@ -3781,6 +3781,13 @@ body {{
     font-size: 11px;
 
     font-weight: 800;
+}}
+
+.phone-input {{
+    min-height: 52px;
+    height: 52px;
+    resize: none;
+    box-sizing: border-box;
 }}
 
 .comment-box {{
