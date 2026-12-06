@@ -4325,7 +4325,7 @@ body {{
             <button
                 type="button"
                 class="btn btn-primary"
-                onclick="openReferModal()">
+                onclick="openInterestModal()">
 
                 Patient Is Interested
 
