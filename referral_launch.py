@@ -1905,6 +1905,21 @@ def render_smart_app(
         "trial_id"
     ]
 
+    # Pull the first phone telecom value from the FHIR Patient resource.
+    patient_resource = patient_context.get("patient", {}) or {}
+    chart_phone = ""
+    for telecom in normalize_list(patient_resource.get("telecom")):
+        if isinstance(telecom, dict) and safe_text(telecom.get("system")).lower() == "phone":
+            chart_phone = safe_text(telecom.get("value"))
+            if chart_phone:
+                break
+
+    # Synthetic sandbox fixture only: provide a reserved fictional number for
+    # John Doe when the test Patient resource has no phone telecom.
+    # Never apply this fallback to real patient identifiers.
+    if patient_id == "helasync-test-002" and not chart_phone:
+        chart_phone = "+1 202-555-0147"
+
     eligibility = evaluate_trial_eligibility(
         trial_info["_trial"],
         patient_context,
@@ -2569,11 +2584,12 @@ def render_smart_app(
                     value="CDS_HOOKS"
                 >
 
-                <label class="form-label" for="patientPhone">Patient phone number</label>
-                <input id="patientPhone" name="patient_phone" type="tel" class="comment-box" autocomplete="tel" required placeholder="(555) 555-5555">
+                <label class="form-label" for="patientPhone">Patient phone number (from chart)</label>
+                <input id="patientPhone" name="patient_phone" type="tel" class="comment-box" autocomplete="tel" required value="{esc(chart_phone)}" placeholder="No phone number in chart — enter one">
+                <p class="field-hint">Prefilled from the patient chart when available. Edit this field if the number is outdated or incorrect.</p>
 
-                <label class="radio-option"><input type="checkbox" name="patient_expressed_interest" value="true" required><span>Patient has expressed interest in learning more about this clinical trial.</span></label>
-                <label class="radio-option"><input type="checkbox" name="sms_consent" value="true" required><span>Patient has agreed to receive SMS communications from HeLaSync about this trial. I have verified this consent.</span></label>
+                <input type="hidden" name="patient_expressed_interest" value="true">
+                <label class="radio-option"><input type="checkbox" name="sms_consent" value="true" required><span>Patient has expressed interest in learning more about this clinical trial and has agreed to receive SMS communication from HeLaSync. I have verified their consent.</span></label>
 
                 <label class="form-label">Optional note</label>
                 <textarea name="note" class="comment-box" placeholder="Add a note for Henri / the research team..."></textarea>
@@ -2590,7 +2606,7 @@ def render_smart_app(
                     <button
                         type="submit"
                         class="btn btn-primary">
-                        Confirm &amp; Send to Henri
+                        Confirm &amp; Send to Research Team
                     </button>
 
                 </div>
@@ -2627,6 +2643,7 @@ def render_smart_app(
 </title>
 
 <style>
+.field-hint {{ color:#64748b; font-size:0.88rem; margin:6px 0 14px; }}
 
 /* =========================================================
    BASE
