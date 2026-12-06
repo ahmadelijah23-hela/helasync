@@ -31,6 +31,7 @@ TRIAL_DIR = Path(__file__).resolve().parent / "Trial_List"
 # Prototype-only storage.
 # This does not survive a Render restart.
 PATIENT_NOT_INTERESTED_RESPONSES: List[Dict[str, Any]] = []
+PATIENT_INTEREST_CONFIRMATIONS: List[Dict[str, Any]] = []
 
 
 # ============================================================
@@ -2484,31 +2485,31 @@ def render_smart_app(
     """
 
     # ========================================================
-    # REFER PATIENT MODAL
+    # PATIENT INTEREST CONFIRMATION MODAL
     # ========================================================
 
     refer_modal = f"""
 
     <div
         class="modal-backdrop"
-        id="referModal">
+        id="interestModal">
 
         <div class="modal-card">
 
             <button
                 class="modal-close"
                 type="button"
-                onclick="closeReferModal()">
+                onclick="closeInterestModal()">
                 ×
             </button>
 
             <div class="modal-title">
-                Refer Patient
+                Patient Is Interested
             </div>
 
             <div class="modal-description">
 
-                Refer this patient to the research team.
+                Confirm the patient’s interest and permission for HeLaSync SMS follow-up.
 
             </div>
 
@@ -2528,9 +2529,9 @@ def render_smart_app(
             </div>
 
             <form
-                id="referForm"
+                id="interestForm"
                 method="post"
-                action="/referrals/from-cds">
+                action="/patient-engagement/confirm-interest">
 
                 <input
                     type="hidden"
@@ -2568,32 +2569,28 @@ def render_smart_app(
                     value="CDS_HOOKS"
                 >
 
-                <label class="form-label">
-                    Next step
-                </label>
+                <label class="form-label" for="patientPhone">Patient phone number</label>
+                <input id="patientPhone" name="patient_phone" type="tel" class="comment-box" autocomplete="tel" required placeholder="(555) 555-5555">
 
-                <label class="radio-option"><input type="radio" name="next_step" value="Coordinator contacts patient" form="referForm" required><span>Coordinator contacts patient</span></label>
-                <label class="radio-option"><input type="radio" name="next_step" value="I discussed it with patient today" form="referForm"><span>I discussed it with patient today</span></label>
+                <label class="radio-option"><input type="checkbox" name="patient_expressed_interest" value="true" required><span>Patient has expressed interest in learning more about this clinical trial.</span></label>
+                <label class="radio-option"><input type="checkbox" name="sms_consent" value="true" required><span>Patient has agreed to receive SMS communications from HeLaSync about this trial. I have verified this consent.</span></label>
 
-                <label class="form-label">
-                    Optional note to research team
-                </label>
-
-                <textarea name="note" class="comment-box" placeholder="Add a note for the research team..."></textarea>
+                <label class="form-label">Optional note</label>
+                <textarea name="note" class="comment-box" placeholder="Add a note for Henri / the research team..."></textarea>
 
                 <div class="modal-actions">
 
                     <button
                         type="button"
                         class="btn btn-secondary"
-                        onclick="closeReferModal()">
+                        onclick="closeInterestModal()">
                         Cancel
                     </button>
 
                     <button
                         type="submit"
                         class="btn btn-primary">
-                        Send referral
+                        Confirm &amp; Send to Henri
                     </button>
 
                 </div>
@@ -4330,7 +4327,7 @@ body {{
                 class="btn btn-primary"
                 onclick="openReferModal()">
 
-                Refer Patient
+                Patient Is Interested
 
             </button>
 
@@ -4377,11 +4374,11 @@ function closeNotInterestedModal() {{
 }}
 
 
-function openReferModal() {{
+function openInterestModal() {{
 
     document
         .getElementById(
-            "referModal"
+            "interestModal"
         )
         .classList.add(
             "active"
@@ -4389,11 +4386,11 @@ function openReferModal() {{
 }}
 
 
-function closeReferModal() {{
+function closeInterestModal() {{
 
     document
         .getElementById(
-            "referModal"
+            "interestModal"
         )
         .classList.remove(
             "active"
@@ -4744,6 +4741,63 @@ async def referral_from_cds(
 
             status_code=500,
         )
+
+
+# ============================================================
+# PATIENT INTEREST + SMS CONSENT CONFIRMATION (PROTOTYPE)
+# ============================================================
+
+@router.post("/patient-engagement/confirm-interest")
+async def confirm_patient_interest(
+    trial_id: str = Form(...),
+    patient_id: str = Form(""),
+    clinician_id: str = Form(""),
+    encounter_id: str = Form(""),
+    hook_instance: str = Form(""),
+    patient_phone: str = Form(...),
+    patient_expressed_interest: str = Form(...),
+    sms_consent: str = Form(...),
+    note: str = Form(""),
+):
+    phone = re.sub(r"[^0-9+() .-]", "", patient_phone).strip()
+    if not phone or patient_expressed_interest.lower() != "true" or sms_consent.lower() != "true":
+        return HTMLResponse("Patient interest and explicit SMS consent are required.", status_code=400)
+
+    confirmation = {
+        "confirmation_id": "HSPI-" + uuid.uuid4().hex[:10].upper(),
+        "timestamp": current_timestamp(),
+        "event": "PATIENT_INTEREST_AND_SMS_CONSENT_CONFIRMED",
+        "trial_id": trial_id, "patient_id": patient_id,
+        "clinician_id": clinician_id, "encounter_id": encounter_id,
+        "hook_instance": hook_instance, "patient_phone": phone,
+        "patient_expressed_interest": True, "sms_consent": True,
+        "consent_source": "clinician-confirmed in HeLaSync Smart App",
+        "note": note.strip(),
+    }
+    PATIENT_INTEREST_CONFIRMATIONS.append(confirmation)
+
+    # Create a research referral record with confirmed interest/consent metadata.
+    # SMS delivery is NOT triggered here: wire this to Henri's approved messaging
+    # provider/API before representing the workflow as live.
+    try:
+        try:
+            create_referral(
+                trial_id=trial_id, patient_id=patient_id, clinician_id=clinician_id,
+                encounter_id=encounter_id, source="PATIENT_INTEREST_CONFIRMED",
+                patient_data={"hook_instance": hook_instance, "source": "HeLaSync Smart App",
+                    "patient_phone": phone, "patient_expressed_interest": True,
+                    "sms_consent": True, "consent_timestamp": confirmation["timestamp"],
+                    "note": note.strip(), "confirmation_id": confirmation["confirmation_id"]},
+            )
+        except TypeError:
+            create_referral(trial_id, patient_id, clinician_id, encounter_id, "PATIENT_INTEREST_CONFIRMED")
+    except Exception as exc:
+        confirmation["referral_error"] = str(exc)
+
+    query = urlencode({"trial_id": trial_id, "patient_id": patient_id,
+        "clinician_id": clinician_id, "encounter_id": encounter_id,
+        "hook_instance": hook_instance, "feedback": "interest-confirmed"})
+    return RedirectResponse(url="/referral-launch?" + query, status_code=303)
 
 
 # ============================================================
