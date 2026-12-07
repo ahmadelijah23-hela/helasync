@@ -1,6 +1,9 @@
 import json
+import uuid
 from typing import Any, Dict
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
+
+import httpx
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,8 +28,6 @@ from research_dashboard import (
 
 from referral_launch import (
     router as referral_launch_router,
-    get_trial,
-    build_trial_information,
 )
 
 
@@ -128,6 +129,83 @@ def flatten_prefetch(prefetch: Dict[str, Any]) -> list[Dict[str, Any]]:
             resources.append(value)
 
     return resources
+
+
+async def fetch_fhir_bundle(
+    fhir_server: str,
+    patient_id: str,
+) -> Dict[str, Any]:
+    """Fetch a Patient and related clinical resources from a FHIR R4 server.
+
+    CDS Hooks prefetch is preferred when supplied. This fallback is used
+    for Swagger/manual requests that omit prefetch. Only HTTPS FHIR servers
+    are accepted here; production deployments should additionally enforce
+    an administrator-configured host allowlist.
+    """
+    parsed = urlparse((fhir_server or "").strip())
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError("fhirServer must be a valid HTTPS FHIR base URL")
+
+    base = fhir_server.rstrip("/")
+    entries: list[Dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add_resource(resource: Any) -> None:
+        if not isinstance(resource, dict) or not resource.get("resourceType"):
+            return
+        key = (str(resource.get("resourceType")), str(resource.get("id", "")))
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append({"resource": resource})
+
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        # Read the Patient directly. HAPI and standard FHIR servers expose
+        # this as GET /Patient/{logical-id}.
+        try:
+            response = await client.get(f"{base}/Patient/{patient_id}", headers={"Accept": "application/fhir+json"})
+            if response.status_code == 200:
+                payload = response.json()
+                if payload.get("resourceType") == "Patient":
+                    add_resource(payload)
+            else:
+                print(f"FHIR Patient read returned HTTP {response.status_code}.")
+        except Exception as exc:
+            print(f"FHIR Patient read failed: {type(exc).__name__}: {exc}")
+
+        # Fetch related resource types using the FHIR patient search parameter.
+        resource_types = (
+            "Condition",
+            "Observation",
+            "MedicationRequest",
+            "MedicationStatement",
+            "Procedure",
+            "AllergyIntolerance",
+        )
+        for resource_type in resource_types:
+            try:
+                response = await client.get(
+                    f"{base}/{resource_type}",
+                    params={"patient": f"Patient/{patient_id}", "_count": "100"},
+                    headers={"Accept": "application/fhir+json"},
+                )
+                if response.status_code != 200:
+                    print(f"FHIR {resource_type} search returned HTTP {response.status_code}.")
+                    continue
+                payload = response.json()
+                if payload.get("resourceType") == "Bundle":
+                    for entry in payload.get("entry", []):
+                        add_resource(_resource_from_entry(entry))
+                elif payload.get("resourceType") == resource_type:
+                    add_resource(payload)
+            except Exception as exc:
+                print(f"FHIR {resource_type} search failed: {type(exc).__name__}: {exc}")
+
+    return {
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": entries,
+    }
 
 
 def find_patient_resource(
@@ -441,25 +519,29 @@ async def helasync_cds(
         print(f"Prefetch keys: {list(prefetch.keys())}")
 
         # --------------------------------------------------------
-        # 1. Build a single FHIR Bundle from CDS Hooks prefetch.
+        # 1. Build a FHIR Bundle from CDS Hooks prefetch. If prefetch
+        # is absent (common in Swagger tests), retrieve resources from
+        # the request's fhirServer using the patient ID.
         # --------------------------------------------------------
-        entries = []
+        resources = flatten_prefetch(prefetch)
+        entries = [{"resource": r} for r in resources]
+        has_clinical_resources = any(
+            r.get("resourceType") not in {"Patient", "Bundle"}
+            for r in resources
+        )
 
-        for resource in prefetch.values():
-            if resource is None:
-                continue
-
-            if (
-                isinstance(resource, dict)
-                and resource.get("resourceType") == "Bundle"
-            ):
-                for entry in resource.get("entry", []):
-                    if isinstance(entry, dict) and entry.get("resource"):
-                        entries.append({
-                            "resource": entry["resource"]
-                        })
-            elif isinstance(resource, dict):
-                entries.append({"resource": resource})
+        fhir_server = request.get("fhirServer") or request.get("fhir_server")
+        if not has_clinical_resources and fhir_server and patient_id:
+            print("Prefetch has no clinical resources; attempting FHIR server retrieval.")
+            try:
+                fetched_bundle = await fetch_fhir_bundle(
+                    str(fhir_server),
+                    str(patient_id),
+                )
+                entries = fetched_bundle.get("entry", [])
+                print(f"FHIR retrieval returned {len(entries)} resources.")
+            except Exception as fetch_error:
+                print(f"FHIR fallback retrieval failed: {type(fetch_error).__name__}: {fetch_error}")
 
         fhir_bundle = {
             "resourceType": "Bundle",
@@ -560,21 +642,23 @@ Do not invent missing clinical information.
 Sanitized patient context:
 {patient_context}
 
-Do not use the original CDS Hooks context for clinical reasoning.
-The original context may contain direct identifiers and is retained
-by the API layer only for routing and Smart App launch metadata.
+Original CDS Hooks context:
+{json.dumps(context, indent=2, default=str)}
 
-Run the HeLaSync 5-agent pipeline using ONLY the sanitized patient
-context above and return ONLY valid JSON for the final CDS Hooks response.
+Run the HeLaSync 5-agent pipeline and return ONLY valid JSON for
+the final CDS Hooks response.
 """
 
         # --------------------------------------------------------
         # 6. ADK session.
         # --------------------------------------------------------
+        # hookInstance is a request correlation identifier and may be reused
+        # by Swagger/client retries; ADK session IDs must be unique.
+        adk_session_id = f"cds-{uuid.uuid4().hex}"
         session = await session_service.create_session(
             app_name=APP_NAME,
             user_id=user_id,
-            session_id=hook_instance,
+            session_id=adk_session_id,
         )
 
         content = types.Content(
@@ -592,37 +676,11 @@ context above and return ONLY valid JSON for the final CDS Hooks response.
 
         final_output = None
 
-        # --------------------------------------------------------
-        # PIPELINE DIAGNOSTICS
-        # --------------------------------------------------------
-        # Track which ADK agents actually execute and which state
-        # output keys are produced. We intentionally log only agent
-        # names / state-key names, never the patient's clinical data.
-        pipeline_agents_seen = []
-        pipeline_state_keys = []
-        pipeline_state_values = {}
-
         async for event in runner.run_async(
             user_id=user_id,
             session_id=session.id,
             new_message=content,
         ):
-            author = getattr(event, "author", None)
-
-            if author and author not in pipeline_agents_seen:
-                pipeline_agents_seen.append(author)
-                print(f"PIPELINE AGENT COMPLETED/EVENT: {author}")
-
-            actions = getattr(event, "actions", None)
-            state_delta = getattr(actions, "state_delta", None) if actions else None
-
-            if isinstance(state_delta, dict):
-                for key, value in state_delta.items():
-                    if key not in pipeline_state_keys:
-                        pipeline_state_keys.append(key)
-                        print(f"PIPELINE STATE KEY PRODUCED: {key}")
-                    pipeline_state_values[key] = value
-
             if event.is_final_response():
                 if event.content and event.content.parts:
                     final_output = "".join(
@@ -630,77 +688,6 @@ context above and return ONLY valid JSON for the final CDS Hooks response.
                         for part in event.content.parts
                         if getattr(part, "text", None)
                     )
-
-        print("")
-        print("=" * 80)
-        print("HELASYNC PIPELINE DIAGNOSTICS")
-        print("=" * 80)
-        print(f"Agents/events seen: {pipeline_agents_seen}")
-        print(f"State keys produced: {pipeline_state_keys}")
-        print(f"Agent 1 patient_data present: {'patient_data' in pipeline_state_keys}")
-        print(f"Agent 2 clinical_profile present: {'clinical_profile' in pipeline_state_keys}")
-        print(f"Agent 3 trial_matches present: {'trial_matches' in pipeline_state_keys}")
-        print(f"Agent 4 eligibility_results present: {'eligibility_results' in pipeline_state_keys}")
-        print(f"Final Agent 5 response present: {bool(final_output)}")
-
-        # --------------------------------------------------------
-        # SAFE PIPELINE CONTENT DIAGNOSTICS
-        # --------------------------------------------------------
-        # Log only structural information needed to diagnose matching.
-        # Do NOT log patient identifiers, clinical values, or raw state.
-        def _safe_json(value):
-            if isinstance(value, str):
-                try:
-                    return json.loads(value)
-                except Exception:
-                    return None
-            if isinstance(value, dict) or isinstance(value, list):
-                return value
-            return None
-
-        trial_matches_state = _safe_json(pipeline_state_values.get("trial_matches"))
-        eligibility_state = _safe_json(pipeline_state_values.get("eligibility_results"))
-        cds_state = _safe_json(pipeline_state_values.get("cds_card"))
-
-        print("PIPELINE CONTENT DIAGNOSTICS")
-        if isinstance(trial_matches_state, dict):
-            candidates = trial_matches_state.get("candidate_trials", [])
-            if isinstance(candidates, list):
-                print(f"Agent 3 candidate trial count: {len(candidates)}")
-                print("Agent 3 candidate trial IDs: " + str([
-                    c.get("trial_id") for c in candidates
-                    if isinstance(c, dict) and c.get("trial_id")
-                ]))
-            else:
-                print("Agent 3 candidate_trials type: " + type(candidates).__name__)
-        else:
-            print("Agent 3 trial_matches parseable JSON: False")
-
-        if isinstance(eligibility_state, dict):
-            print("Agent 4 verification_status: " + str(eligibility_state.get("verification_status")))
-            verified = eligibility_state.get("verified_trials", [])
-            if isinstance(verified, list):
-                print(f"Agent 4 verified trial count: {len(verified)}")
-                print("Agent 4 trial statuses: " + str([
-                    {
-                        "trial_id": v.get("trial_id"),
-                        "overall_status": v.get("overall_status")
-                    }
-                    for v in verified
-                    if isinstance(v, dict)
-                ]))
-            else:
-                print("Agent 4 verified_trials type: " + type(verified).__name__)
-        else:
-            print("Agent 4 eligibility_results parseable JSON: False")
-
-        if isinstance(cds_state, dict):
-            cds_cards = cds_state.get("cards", [])
-            print(f"Agent 5 cds_card count: {len(cds_cards) if isinstance(cds_cards, list) else 'non-list'}")
-        else:
-            print("Agent 5 cds_card parseable JSON: False")
-
-        print("=" * 80)
 
         # --------------------------------------------------------
         # 8. Parse final Agent 5 JSON.
@@ -776,90 +763,6 @@ context above and return ONLY valid JSON for the final CDS Hooks response.
             card["indicator"] = "info"
 
             if trial_id:
-                # ----------------------------------------------------
-                # Populate clinician-facing trial metadata directly
-                # from the canonical trial record. Agent 5 may return
-                # a generic fallback such as "PI: Not listed" even
-                # when the trial JSON contains the PI.
-                # ----------------------------------------------------
-                try:
-                    trial_record = get_trial(trial_id)
-                    if trial_record:
-                        trial_info = build_trial_information(
-                            trial_id,
-                            trial_record,
-                        )
-
-                        pi_name = str(
-                            trial_info.get("pi_name", "")
-                        ).strip()
-
-                        canonical_trial_name = str(
-                            trial_info.get("trial_name", "")
-                        ).strip()
-
-                        # Preserve the Agent 5 detail when useful, but
-                        # replace the PI fallback with the canonical PI.
-                        if pi_name and pi_name.lower() not in {
-                            "information not available",
-                            "not listed",
-                            "unknown",
-                        }:
-                            lines = detail.splitlines()
-                            replaced_pi = False
-
-                            for index, line in enumerate(lines):
-                                if line.strip().lower().startswith("pi:"):
-                                    lines[index] = f"PI: {pi_name}"
-                                    replaced_pi = True
-                                    break
-
-                            if replaced_pi:
-                                detail = "\n".join(lines)
-                            else:
-                                detail = (
-                                    f"{detail.rstrip()}\n\nPI: {pi_name}"
-                                )
-
-                        # Lock the clinician-facing trial label.
-                        # Agent 5 may return the legacy "HeLaSync: " prefix;
-                        # the CDS card must display "Clinical Trial: " instead.
-                        if detail.startswith("HeLaSync: "):
-                            detail = (
-                                "Clinical Trial: "
-                                + detail[len("HeLaSync: "):]
-                            )
-
-                        # Remove the HeLaSync sponsor/platform prefix from
-                        # the trial name itself. Keep the source label
-                        # "HeLaSync" unchanged. This is the only card-copy
-                        # correction applied here.
-                        if detail.startswith("Clinical Trial: HeLaSync "):
-                            detail = (
-                                "Clinical Trial: "
-                                + detail[len("Clinical Trial: HeLaSync "):]
-                            )
-
-                        # If Agent 5 did not provide a usable trial name,
-                        # use the canonical name from the trial record.
-                        if canonical_trial_name and (
-                            not detail
-                            or detail.strip() == "HeLaSync:"
-                        ):
-                            detail = (
-                                f"Clinical Trial: {canonical_trial_name}"
-                            )
-
-                except Exception as trial_metadata_error:
-                    # Metadata enrichment must never break the CDS card.
-                    print(
-                        "Trial metadata enrichment warning: "
-                        f"{type(trial_metadata_error).__name__}: "
-                        f"{trial_metadata_error}"
-                    )
-
-                card["detail"] = detail
-
                 referral_url = (
                     "https://helasync.onrender.com/referral-launch?"
                     + urlencode(
