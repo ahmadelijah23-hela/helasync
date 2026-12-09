@@ -741,6 +741,24 @@ the final CDS Hooks response.
             detail = str(card.get("detail", ""))
             extension = card.get("extension", {}) or {}
 
+            # Clean legacy/agent-generated title prefixes without inventing
+            # trial metadata. If PI is unknown, omit the empty/"Not listed"
+            # line rather than presenting it as part of the study synopsis.
+            detail_lines = [line.strip() for line in detail.splitlines()]
+            cleaned_lines = []
+            for line in detail_lines:
+                if line.lower().startswith("helasync:"):
+                    line = line.split(":", 1)[1].strip()
+                line = line.replace("HeLaSync HeLaSync ", "HeLaSync ")
+                if line.lower().startswith("pi:") and line.split(":", 1)[1].strip().lower() in {
+                    "", "not listed", "unknown", "n/a", "none"
+                }:
+                    continue
+                if line:
+                    cleaned_lines.append(line)
+            detail = "\n".join(cleaned_lines)
+            card["detail"] = detail
+
             trial_id = extension.get("helasync_trial_id")
 
             if not trial_id:
