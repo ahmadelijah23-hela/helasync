@@ -854,19 +854,31 @@ the final CDS Hooks response.
             # trial record; do not rely on the language model to invent PI.
             trial_meta = _trial_card_metadata(str(trial_id or ""))
             pi_name = trial_meta.get("pi", "").strip()
-            affiliation = trial_meta.get("affiliation", "").strip()
-            if pi_name:
-                # Replace any stale/missing PI line, preserving other synopsis text.
-                detail_lines = [
-                    line for line in detail.splitlines()
-                    if not re.match(r"^\s*(PI|Principal Investigator)\s*:", line, re.I)
+
+            # Render a compact, consistent synopsis: study title and PI only.
+            # Deliberately omit institution/location from the clinician card.
+            study_title = str(trial_meta.get("title", "") or "").strip()
+            if not study_title:
+                # Derive title from the agent detail if local metadata has no title.
+                candidate_lines = [
+                    line.strip() for line in detail.splitlines()
+                    if line.strip()
+                    and not re.match(r"^\s*(PI|Principal Investigator)\s*:", line, re.I)
                 ]
-                pi_line = f"Principal Investigator: {pi_name}"
-                if affiliation:
-                    pi_line += f" — {affiliation}"
-                detail_lines.append(pi_line)
-                detail = "\n".join(line for line in detail_lines if line.strip())
-                card["detail"] = detail
+                study_title = candidate_lines[0] if candidate_lines else ""
+
+            study_title = re.sub(r"^\s*Clinical\s+Trial\s*:\s*", "", study_title, flags=re.I)
+            study_title = re.sub(r"^\s*HeLaSync\s*:?\s*", "", study_title, flags=re.I)
+            study_title = re.sub(r"^(?:HeLaSync\s+)+", "", study_title, flags=re.I).strip()
+            # Remove a legacy appended trial identifier if present.
+            study_title = re.sub(r"\s*\((?:NCT|NCTFAKE)[^)]+\)\s*$", "", study_title, flags=re.I).strip()
+
+            detail_parts = []
+            if study_title:
+                detail_parts.append(f"Clinical Trial: {study_title}")
+            if pi_name:
+                detail_parts.append(f"PI: {pi_name}")
+            card["detail"] = "\n\n".join(detail_parts)
 
             # Do not expose internal extension metadata to the EHR.
             card.pop("extension", None)
