@@ -1,4 +1,6 @@
 import json
+import os
+import re
 import uuid
 from typing import Any, Dict
 from urllib.parse import urlencode, urlparse
@@ -29,6 +31,82 @@ from research_dashboard import (
 from referral_launch import (
     router as referral_launch_router,
 )
+
+
+# ============================================================
+# TRIAL METADATA LOOKUP (safe when local trial files are absent)
+# ============================================================
+
+def _walk_dicts(value):
+    """Yield dictionaries recursively from JSON-like trial records."""
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_dicts(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_dicts(child)
+
+
+def _find_trial_metadata(trial_id: str) -> Dict[str, str]:
+    """Find a matching local trial JSON and extract PI/affiliation if present."""
+    wanted = (trial_id or "").strip().lower()
+    result = {"title": "", "pi": "", "affiliation": "", "sponsor": ""}
+    if not wanted:
+        return result
+
+    roots = [os.path.join(os.path.dirname(__file__), "Trial_List"), "Trial_List"]
+    seen_paths = set()
+    for root in roots:
+        root = os.path.abspath(root)
+        if root in seen_paths or not os.path.isdir(root):
+            continue
+        seen_paths.add(root)
+        for dirpath, _, filenames in os.walk(root):
+            for filename in filenames:
+                if not filename.lower().endswith(".json"):
+                    continue
+                path = os.path.join(dirpath, filename)
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        payload = json.load(f)
+                except (OSError, json.JSONDecodeError):
+                    continue
+                for obj in _walk_dicts(payload):
+                    ids = [obj.get(k) for k in ("trial_id", "nct_id", "NCTId", "id")]
+                    ids += [obj.get("protocolSection", {}).get("identificationModule", {}).get("nctId")]
+                    if not any(str(v or "").strip().lower() == wanted for v in ids):
+                        continue
+                    # Prefer explicit project fields, then ClinicalTrials.gov structures.
+                    result["title"] = str(obj.get("title") or obj.get("briefTitle") or obj.get("protocolSection", {}).get("identificationModule", {}).get("briefTitle") or "").strip()
+                    result["pi"] = str(obj.get("pi_name") or obj.get("principal_investigator") or obj.get("principalInvestigator") or "").strip()
+                    result["affiliation"] = str(obj.get("institution") or obj.get("affiliation") or obj.get("pi_affiliation") or "").strip()
+                    result["sponsor"] = str(obj.get("sponsor") or "").strip()
+                    officials = obj.get("protocolSection", {}).get("contactsLocationsModule", {}).get("overallOfficials", [])
+                    if not officials:
+                        officials = obj.get("overallOfficials", [])
+                    if not result["pi"] and isinstance(officials, list):
+                        for official in officials:
+                            if not isinstance(official, dict):
+                                continue
+                            role = str(official.get("role", "")).lower().replace("_", " ")
+                            if "principal investigator" in role or role.strip() == "pi":
+                                result["pi"] = str(official.get("name") or "").strip()
+                                result["affiliation"] = result["affiliation"] or str(official.get("affiliation") or "").strip()
+                                if result["pi"]:
+                                    break
+                    if result["pi"] or result["title"] or result["affiliation"]:
+                        return result
+    return result
+
+
+def _trial_card_metadata(trial_id: str) -> Dict[str, str]:
+    """Stable card-enrichment wrapper; never raises for missing trial metadata."""
+    try:
+        return _find_trial_metadata(trial_id)
+    except Exception as exc:
+        print(f"Trial metadata lookup skipped: {type(exc).__name__}: {exc}")
+        return {"title": "", "pi": "", "affiliation": "", "sponsor": ""}
 
 
 # ============================================================
@@ -781,13 +859,13 @@ the final CDS Hooks response.
                 # Replace any stale/missing PI line, preserving other synopsis text.
                 detail_lines = [
                     line for line in detail.splitlines()
-                    if not re.match(r"^\\s*(PI|Principal Investigator)\\s*:", line, re.I)
+                    if not re.match(r"^\s*(PI|Principal Investigator)\s*:", line, re.I)
                 ]
                 pi_line = f"Principal Investigator: {pi_name}"
                 if affiliation:
                     pi_line += f" — {affiliation}"
                 detail_lines.append(pi_line)
-                detail = "\\n".join(line for line in detail_lines if line.strip())
+                detail = "\n".join(line for line in detail_lines if line.strip())
                 card["detail"] = detail
 
             # Do not expose internal extension metadata to the EHR.
