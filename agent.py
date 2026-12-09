@@ -73,33 +73,112 @@ trial_list_json = json.dumps(
 
 
 def build_trial_reference(trials):
-    """Build a compact, model-friendly reference containing only fields
-    needed for candidate matching and preliminary eligibility verification.
-    This keeps Agent 4 prompts small and avoids unnecessary model latency.
+    """Build a compact normalized trial reference for matching and verification.
+
+    Supports ClinicalTrials.gov protocolSection fields and HeLaSync custom
+    metadata. PI extraction prioritizes contactsLocationsModule.overallOfficials
+    with PRINCIPAL_INVESTIGATOR role, then falls back to custom pi_name fields.
     """
     reference = []
+
     for trial in trials:
         protocol = trial.get("protocolSection", {}) or {}
         identification = protocol.get("identificationModule", {}) or {}
         status = protocol.get("statusModule", {}) or {}
         conditions = protocol.get("conditionsModule", {}) or {}
         eligibility = protocol.get("eligibilityModule", {}) or {}
-        sponsor = protocol.get("sponsorCollaboratorsModule", {}) or {}
+        sponsor_module = protocol.get("sponsorCollaboratorsModule", {}) or {}
         design = protocol.get("designModule", {}) or {}
+        contacts_locations = protocol.get("contactsLocationsModule", {}) or {}
+
+        trial_id = (
+            identification.get("nctId")
+            or trial.get("trial_id")
+            or trial.get("id")
+            or ""
+        )
+        trial_title = (
+            identification.get("briefTitle")
+            or identification.get("officialTitle")
+            or trial.get("trial_title")
+            or trial.get("title")
+            or ""
+        )
+
+        lead_sponsor = sponsor_module.get("leadSponsor", {}) or {}
+        sponsor_name = (
+            lead_sponsor.get("name")
+            or trial.get("sponsor")
+            or trial.get("sponsor_name")
+            or ""
+        )
+
+        # Find the explicitly designated PI; do not assume the first official
+        # is the principal investigator.
+        principal_investigator = ""
+        officials = contacts_locations.get("overallOfficials", []) or []
+        for official in officials:
+            role = str(official.get("role", "")).upper().strip()
+            if role in {"PRINCIPAL_INVESTIGATOR", "PRINCIPAL INVESTIGATOR", "PI"}:
+                principal_investigator = str(official.get("name", "")).strip()
+                if principal_investigator:
+                    break
+
+        # Some nonstandard datasets put officials in sponsorCollaboratorsModule.
+        if not principal_investigator:
+            for official in sponsor_module.get("overallOfficials", []) or []:
+                role = str(official.get("role", "")).upper().strip()
+                if role in {"PRINCIPAL_INVESTIGATOR", "PRINCIPAL INVESTIGATOR", "PI"}:
+                    principal_investigator = str(official.get("name", "")).strip()
+                    if principal_investigator:
+                        break
+
+        # HeLaSync custom trial JSON fallback.
+        if not principal_investigator:
+            principal_investigator = str(
+                trial.get("pi_name")
+                or trial.get("principal_investigator")
+                or ""
+            ).strip()
+
+        institution = (
+            trial.get("institution")
+            or trial.get("research_institution")
+            or ""
+        )
+        locations = contacts_locations.get("locations", []) or []
+        if not institution and locations:
+            first_location = locations[0] or {}
+            institution = first_location.get("facility") or first_location.get("name") or ""
 
         reference.append({
-            "trial_id": identification.get("nctId") or trial.get("trial_id") or trial.get("id", ""),
-            "trial_title": identification.get("briefTitle") or identification.get("officialTitle", ""),
-            "status": status.get("overallStatus", ""),
-            "conditions": conditions.get("conditions", []),
-            "eligibility_criteria": eligibility.get("eligibilityCriteria", ""),
-            "min_age": eligibility.get("minimumAge", ""),
-            "max_age": eligibility.get("maximumAge", ""),
-            "sex": eligibility.get("sex", ""),
-            "sponsor": (sponsor.get("leadSponsor") or {}).get("name", ""),
-            "principal_investigator": (sponsor.get("overallOfficials") or [{}])[0].get("name", "") if sponsor.get("overallOfficials") else "",
-            "study_type": design.get("studyType", "")
+            "trial_id": trial_id,
+            "trial_title": trial_title,
+            "official_title": (
+                identification.get("officialTitle")
+                or trial.get("official_title")
+                or ""
+            ),
+            "status": status.get("overallStatus") or trial.get("status") or "",
+            "conditions": conditions.get("conditions") or trial.get("conditions") or [],
+            "eligibility_criteria": (
+                eligibility.get("eligibilityCriteria")
+                or trial.get("eligibility_criteria")
+                or ""
+            ),
+            "min_age": eligibility.get("minimumAge") or trial.get("min_age") or "",
+            "max_age": eligibility.get("maximumAge") or trial.get("max_age") or "",
+            "sex": eligibility.get("sex") or trial.get("sex") or "",
+            "sponsor": sponsor_name,
+            "principal_investigator": principal_investigator,
+            "institution": institution,
+            "research_team": trial.get("research_team", ""),
+            "research_email": trial.get("research_email", ""),
+            "study_duration": trial.get("study_duration") or trial.get("duration") or "",
+            "reimbursement": trial.get("reimbursement") or trial.get("compensation") or "",
+            "study_type": design.get("studyType") or trial.get("study_type") or "",
         })
+
     return reference
 
 
