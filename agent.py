@@ -113,33 +113,46 @@ def build_trial_reference(trials):
             or ""
         )
 
-        # Find the explicitly designated PI; do not assume the first official
-        # is the principal investigator.
-        principal_investigator = ""
+        # Prefer HeLaSync's explicit PI display field when present (it may
+        # include credentials such as "Dr."). Otherwise resolve the official
+        # whose role explicitly identifies them as the principal investigator.
+        principal_investigator = str(
+            trial.get("pi_name")
+            or trial.get("principal_investigator")
+            or ""
+        ).strip()
+
+        def is_pi_role(role_value):
+            role = str(role_value or "").strip().upper().replace("_", " ")
+            return role in {
+                "PRINCIPAL INVESTIGATOR",
+                "PRINCIPAL INVESTIGATOR (PI)",
+                "PI",
+            }
+
         officials = contacts_locations.get("overallOfficials", []) or []
-        for official in officials:
-            role = str(official.get("role", "")).upper().strip()
-            if role in {"PRINCIPAL_INVESTIGATOR", "PRINCIPAL INVESTIGATOR", "PI"}:
-                principal_investigator = str(official.get("name", "")).strip()
-                if principal_investigator:
-                    break
+        if not principal_investigator:
+            for official in officials:
+                if not isinstance(official, dict):
+                    continue
+                if is_pi_role(official.get("role")):
+                    principal_investigator = str(
+                        official.get("name", "")
+                    ).strip()
+                    if principal_investigator:
+                        break
 
         # Some nonstandard datasets put officials in sponsorCollaboratorsModule.
         if not principal_investigator:
             for official in sponsor_module.get("overallOfficials", []) or []:
-                role = str(official.get("role", "")).upper().strip()
-                if role in {"PRINCIPAL_INVESTIGATOR", "PRINCIPAL INVESTIGATOR", "PI"}:
-                    principal_investigator = str(official.get("name", "")).strip()
+                if not isinstance(official, dict):
+                    continue
+                if is_pi_role(official.get("role")):
+                    principal_investigator = str(
+                        official.get("name", "")
+                    ).strip()
                     if principal_investigator:
                         break
-
-        # HeLaSync custom trial JSON fallback.
-        if not principal_investigator:
-            principal_investigator = str(
-                trial.get("pi_name")
-                or trial.get("principal_investigator")
-                or ""
-            ).strip()
 
         institution = (
             trial.get("institution")
