@@ -772,6 +772,24 @@ the final CDS Hooks response.
                     if possible.upper().startswith("NCT"):
                         trial_id = possible
 
+            # Deterministically enrich the card from the matching local
+            # trial record; do not rely on the language model to invent PI.
+            trial_meta = _trial_card_metadata(str(trial_id or ""))
+            pi_name = trial_meta.get("pi", "").strip()
+            affiliation = trial_meta.get("affiliation", "").strip()
+            if pi_name:
+                # Replace any stale/missing PI line, preserving other synopsis text.
+                detail_lines = [
+                    line for line in detail.splitlines()
+                    if not re.match(r"^\\s*(PI|Principal Investigator)\\s*:", line, re.I)
+                ]
+                pi_line = f"Principal Investigator: {pi_name}"
+                if affiliation:
+                    pi_line += f" — {affiliation}"
+                detail_lines.append(pi_line)
+                detail = "\\n".join(line for line in detail_lines if line.strip())
+                card["detail"] = detail
+
             # Do not expose internal extension metadata to the EHR.
             card.pop("extension", None)
 
