@@ -1,4 +1,5 @@
 import json
+from datetime import date, datetime
 import os
 import re
 import uuid
@@ -319,6 +320,20 @@ def find_patient_resource(
         "resourceType": "Patient",
         "id": patient_id,
     }
+
+
+def calculate_patient_age(birth_date: Any, today: date | None = None) -> int | None:
+    """Calculate age in completed years from a FHIR date/dateTime birthDate."""
+    if not birth_date:
+        return None
+    try:
+        # FHIR Patient.birthDate is normally YYYY-MM-DD; tolerate ISO datetime.
+        parsed = date.fromisoformat(str(birth_date)[:10])
+        today = today or date.today()
+        age = today.year - parsed.year - ((today.month, today.day) < (parsed.month, parsed.day))
+        return age if age >= 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 def normalize_patient(
@@ -876,6 +891,12 @@ the final CDS Hooks response.
             detail_parts = []
             if study_title:
                 detail_parts.append(f"Clinical Trial: {study_title}")
+
+            # Add age to the clinician-facing CDS card from the FHIR Patient.
+            patient_age = calculate_patient_age(patient.get("birthDate"))
+            if patient_age is not None:
+                detail_parts.append(f"Patient Age: {patient_age} years")
+
             if pi_name:
                 detail_parts.append(f"PI: {pi_name}")
             card["detail"] = "\n\n".join(detail_parts)
