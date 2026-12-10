@@ -1,12 +1,8 @@
 import json
-from datetime import date, datetime
-import os
-import re
-import uuid
+from datetime import date
 from typing import Any, Dict
 from urllib.parse import urlencode, urlparse
-
-import httpx
+from urllib.request import Request, urlopen
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -32,82 +28,6 @@ from research_dashboard import (
 from referral_launch import (
     router as referral_launch_router,
 )
-
-
-# ============================================================
-# TRIAL METADATA LOOKUP (safe when local trial files are absent)
-# ============================================================
-
-def _walk_dicts(value):
-    """Yield dictionaries recursively from JSON-like trial records."""
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from _walk_dicts(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _walk_dicts(child)
-
-
-def _find_trial_metadata(trial_id: str) -> Dict[str, str]:
-    """Find a matching local trial JSON and extract PI/affiliation if present."""
-    wanted = (trial_id or "").strip().lower()
-    result = {"title": "", "pi": "", "affiliation": "", "sponsor": ""}
-    if not wanted:
-        return result
-
-    roots = [os.path.join(os.path.dirname(__file__), "Trial_List"), "Trial_List"]
-    seen_paths = set()
-    for root in roots:
-        root = os.path.abspath(root)
-        if root in seen_paths or not os.path.isdir(root):
-            continue
-        seen_paths.add(root)
-        for dirpath, _, filenames in os.walk(root):
-            for filename in filenames:
-                if not filename.lower().endswith(".json"):
-                    continue
-                path = os.path.join(dirpath, filename)
-                try:
-                    with open(path, "r", encoding="utf-8") as f:
-                        payload = json.load(f)
-                except (OSError, json.JSONDecodeError):
-                    continue
-                for obj in _walk_dicts(payload):
-                    ids = [obj.get(k) for k in ("trial_id", "nct_id", "NCTId", "id")]
-                    ids += [obj.get("protocolSection", {}).get("identificationModule", {}).get("nctId")]
-                    if not any(str(v or "").strip().lower() == wanted for v in ids):
-                        continue
-                    # Prefer explicit project fields, then ClinicalTrials.gov structures.
-                    result["title"] = str(obj.get("title") or obj.get("briefTitle") or obj.get("protocolSection", {}).get("identificationModule", {}).get("briefTitle") or "").strip()
-                    result["pi"] = str(obj.get("pi_name") or obj.get("principal_investigator") or obj.get("principalInvestigator") or "").strip()
-                    result["affiliation"] = str(obj.get("institution") or obj.get("affiliation") or obj.get("pi_affiliation") or "").strip()
-                    result["sponsor"] = str(obj.get("sponsor") or "").strip()
-                    officials = obj.get("protocolSection", {}).get("contactsLocationsModule", {}).get("overallOfficials", [])
-                    if not officials:
-                        officials = obj.get("overallOfficials", [])
-                    if not result["pi"] and isinstance(officials, list):
-                        for official in officials:
-                            if not isinstance(official, dict):
-                                continue
-                            role = str(official.get("role", "")).lower().replace("_", " ")
-                            if "principal investigator" in role or role.strip() == "pi":
-                                result["pi"] = str(official.get("name") or "").strip()
-                                result["affiliation"] = result["affiliation"] or str(official.get("affiliation") or "").strip()
-                                if result["pi"]:
-                                    break
-                    if result["pi"] or result["title"] or result["affiliation"]:
-                        return result
-    return result
-
-
-def _trial_card_metadata(trial_id: str) -> Dict[str, str]:
-    """Stable card-enrichment wrapper; never raises for missing trial metadata."""
-    try:
-        return _find_trial_metadata(trial_id)
-    except Exception as exc:
-        print(f"Trial metadata lookup skipped: {type(exc).__name__}: {exc}")
-        return {"title": "", "pi": "", "affiliation": "", "sponsor": ""}
 
 
 # ============================================================
@@ -210,83 +130,6 @@ def flatten_prefetch(prefetch: Dict[str, Any]) -> list[Dict[str, Any]]:
     return resources
 
 
-async def fetch_fhir_bundle(
-    fhir_server: str,
-    patient_id: str,
-) -> Dict[str, Any]:
-    """Fetch a Patient and related clinical resources from a FHIR R4 server.
-
-    CDS Hooks prefetch is preferred when supplied. This fallback is used
-    for Swagger/manual requests that omit prefetch. Only HTTPS FHIR servers
-    are accepted here; production deployments should additionally enforce
-    an administrator-configured host allowlist.
-    """
-    parsed = urlparse((fhir_server or "").strip())
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise ValueError("fhirServer must be a valid HTTPS FHIR base URL")
-
-    base = fhir_server.rstrip("/")
-    entries: list[Dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
-
-    def add_resource(resource: Any) -> None:
-        if not isinstance(resource, dict) or not resource.get("resourceType"):
-            return
-        key = (str(resource.get("resourceType")), str(resource.get("id", "")))
-        if key in seen:
-            return
-        seen.add(key)
-        entries.append({"resource": resource})
-
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-        # Read the Patient directly. HAPI and standard FHIR servers expose
-        # this as GET /Patient/{logical-id}.
-        try:
-            response = await client.get(f"{base}/Patient/{patient_id}", headers={"Accept": "application/fhir+json"})
-            if response.status_code == 200:
-                payload = response.json()
-                if payload.get("resourceType") == "Patient":
-                    add_resource(payload)
-            else:
-                print(f"FHIR Patient read returned HTTP {response.status_code}.")
-        except Exception as exc:
-            print(f"FHIR Patient read failed: {type(exc).__name__}: {exc}")
-
-        # Fetch related resource types using the FHIR patient search parameter.
-        resource_types = (
-            "Condition",
-            "Observation",
-            "MedicationRequest",
-            "MedicationStatement",
-            "Procedure",
-            "AllergyIntolerance",
-        )
-        for resource_type in resource_types:
-            try:
-                response = await client.get(
-                    f"{base}/{resource_type}",
-                    params={"patient": f"Patient/{patient_id}", "_count": "100"},
-                    headers={"Accept": "application/fhir+json"},
-                )
-                if response.status_code != 200:
-                    print(f"FHIR {resource_type} search returned HTTP {response.status_code}.")
-                    continue
-                payload = response.json()
-                if payload.get("resourceType") == "Bundle":
-                    for entry in payload.get("entry", []):
-                        add_resource(_resource_from_entry(entry))
-                elif payload.get("resourceType") == resource_type:
-                    add_resource(payload)
-            except Exception as exc:
-                print(f"FHIR {resource_type} search failed: {type(exc).__name__}: {exc}")
-
-    return {
-        "resourceType": "Bundle",
-        "type": "collection",
-        "entry": entries,
-    }
-
-
 def find_patient_resource(
     fhir_bundle: Dict[str, Any],
     patient_id: str,
@@ -322,17 +165,61 @@ def find_patient_resource(
     }
 
 
-def calculate_patient_age(birth_date: Any, today: date | None = None) -> int | None:
-    """Calculate age in completed years from a FHIR date/dateTime birthDate."""
-    if not birth_date:
+def fetch_full_fhir_patient(
+    fhir_server: str,
+    patient_id: str,
+    timeout: float = 8.0,
+) -> Dict[str, Any] | None:
+    """Fetch a full Patient when CDS prefetch supplies a subsetted resource."""
+    if not fhir_server or not patient_id:
+        return None
+
+    parsed = urlparse(fhir_server.rstrip("/"))
+    # Require HTTPS and a hostname; don't follow arbitrary non-web schemes.
+    if parsed.scheme != "https" or not parsed.hostname:
+        print("Skipping full Patient fetch: fhirServer must be HTTPS.")
+        return None
+
+    patient_url = (
+        fhir_server.rstrip("/")
+        + "/Patient/"
+        + patient_id
+    )
+    req = Request(
+        patient_url,
+        headers={
+            "Accept": "application/fhir+json, application/json",
+            "User-Agent": "HeLaSync-CDS/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urlopen(req, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if (
+            isinstance(payload, dict)
+            and payload.get("resourceType") == "Patient"
+            and str(payload.get("id", "")) == str(patient_id)
+        ):
+            return payload
+        print("FHIR server returned a nonmatching Patient resource.")
+    except Exception as exc:
+        print(f"Full Patient fetch failed: {type(exc).__name__}: {exc}")
+    return None
+
+
+def age_from_birth_date(birth_date: Any) -> int | None:
+    """Calculate completed age from a FHIR YYYY, YYYY-MM, or YYYY-MM-DD date."""
+    if not isinstance(birth_date, str) or not birth_date.strip():
         return None
     try:
-        # FHIR Patient.birthDate is normally YYYY-MM-DD; tolerate ISO datetime.
-        parsed = date.fromisoformat(str(birth_date)[:10])
-        today = today or date.today()
-        age = today.year - parsed.year - ((today.month, today.day) < (parsed.month, parsed.day))
-        return age if age >= 0 else None
-    except (TypeError, ValueError):
+        parts = birth_date.split("-")
+        year = int(parts[0])
+        month = int(parts[1]) if len(parts) > 1 else 1
+        day = int(parts[2]) if len(parts) > 2 else 1
+        today = date.today()
+        return today.year - year - ((today.month, today.day) < (month, day))
+    except (ValueError, IndexError):
         return None
 
 
@@ -612,29 +499,25 @@ async def helasync_cds(
         print(f"Prefetch keys: {list(prefetch.keys())}")
 
         # --------------------------------------------------------
-        # 1. Build a FHIR Bundle from CDS Hooks prefetch. If prefetch
-        # is absent (common in Swagger tests), retrieve resources from
-        # the request's fhirServer using the patient ID.
+        # 1. Build a single FHIR Bundle from CDS Hooks prefetch.
         # --------------------------------------------------------
-        resources = flatten_prefetch(prefetch)
-        entries = [{"resource": r} for r in resources]
-        has_clinical_resources = any(
-            r.get("resourceType") not in {"Patient", "Bundle"}
-            for r in resources
-        )
+        entries = []
 
-        fhir_server = request.get("fhirServer") or request.get("fhir_server")
-        if not has_clinical_resources and fhir_server and patient_id:
-            print("Prefetch has no clinical resources; attempting FHIR server retrieval.")
-            try:
-                fetched_bundle = await fetch_fhir_bundle(
-                    str(fhir_server),
-                    str(patient_id),
-                )
-                entries = fetched_bundle.get("entry", [])
-                print(f"FHIR retrieval returned {len(entries)} resources.")
-            except Exception as fetch_error:
-                print(f"FHIR fallback retrieval failed: {type(fetch_error).__name__}: {fetch_error}")
+        for resource in prefetch.values():
+            if resource is None:
+                continue
+
+            if (
+                isinstance(resource, dict)
+                and resource.get("resourceType") == "Bundle"
+            ):
+                for entry in resource.get("entry", []):
+                    if isinstance(entry, dict) and entry.get("resource"):
+                        entries.append({
+                            "resource": entry["resource"]
+                        })
+            elif isinstance(resource, dict):
+                entries.append({"resource": resource})
 
         fhir_bundle = {
             "resourceType": "Bundle",
@@ -652,6 +535,39 @@ async def helasync_cds(
             patient_id,
             prefetch=prefetch,
         )
+
+        # CDS Sandbox may send a SUBSETTED Patient without birthDate.
+        # Fetch the full Patient from the request's FHIR server as fallback.
+        fhir_server = request.get("fhirServer", "")
+        if not patient.get("birthDate"):
+            full_patient = fetch_full_fhir_patient(
+                fhir_server, patient_id
+            )
+            if full_patient and full_patient.get("birthDate"):
+                patient = full_patient
+                patient["id"] = patient_id
+                replaced = False
+                for entry in fhir_bundle.get("entry", []):
+                    resource = _resource_from_entry(entry)
+                    if (
+                        resource
+                        and resource.get("resourceType") == "Patient"
+                        and str(resource.get("id", "")) == str(patient_id)
+                    ):
+                        entry["resource"] = patient
+                        replaced = True
+                        break
+                if not replaced:
+                    fhir_bundle.setdefault("entry", []).append(
+                        {"resource": patient}
+                    )
+                print(
+                    "Retrieved full Patient from FHIR server; "
+                    f"birthDate={patient.get('birthDate')}"
+                )
+
+        patient_age = age_from_birth_date(patient.get("birthDate"))
+        print(f"Resolved patient age for CDS card: {patient_age}")
 
         print("")
         print("Normalized Patient resource:")
@@ -745,13 +661,10 @@ the final CDS Hooks response.
         # --------------------------------------------------------
         # 6. ADK session.
         # --------------------------------------------------------
-        # hookInstance is a request correlation identifier and may be reused
-        # by Swagger/client retries; ADK session IDs must be unique.
-        adk_session_id = f"cds-{uuid.uuid4().hex}"
         session = await session_service.create_session(
             app_name=APP_NAME,
             user_id=user_id,
-            session_id=adk_session_id,
+            session_id=hook_instance,
         )
 
         content = types.Content(
@@ -832,25 +745,13 @@ the final CDS Hooks response.
                 continue
 
             detail = str(card.get("detail", ""))
+            # Add age deterministically after Agent 5 card generation.
+            # Avoid duplicate insertion if the model already included it.
+            if patient_age is not None and "patient age:" not in detail.lower():
+                age_line = f"Patient Age: {patient_age} years"
+                detail = (detail.rstrip() + "\n\n" + age_line).strip()
+                card["detail"] = detail
             extension = card.get("extension", {}) or {}
-
-            # Clean legacy/agent-generated title prefixes without inventing
-            # trial metadata. If PI is unknown, omit the empty/"Not listed"
-            # line rather than presenting it as part of the study synopsis.
-            detail_lines = [line.strip() for line in detail.splitlines()]
-            cleaned_lines = []
-            for line in detail_lines:
-                if line.lower().startswith("helasync:"):
-                    line = line.split(":", 1)[1].strip()
-                line = line.replace("HeLaSync HeLaSync ", "HeLaSync ")
-                if line.lower().startswith("pi:") and line.split(":", 1)[1].strip().lower() in {
-                    "", "not listed", "unknown", "n/a", "none"
-                }:
-                    continue
-                if line:
-                    cleaned_lines.append(line)
-            detail = "\n".join(cleaned_lines)
-            card["detail"] = detail
 
             trial_id = extension.get("helasync_trial_id")
 
@@ -864,42 +765,6 @@ the final CDS Hooks response.
                     )
                     if possible.upper().startswith("NCT"):
                         trial_id = possible
-
-            # Deterministically enrich the card from the matching local
-            # trial record; do not rely on the language model to invent PI.
-            trial_meta = _trial_card_metadata(str(trial_id or ""))
-            pi_name = trial_meta.get("pi", "").strip()
-
-            # Render a compact, consistent synopsis: study title and PI only.
-            # Deliberately omit institution/location from the clinician card.
-            study_title = str(trial_meta.get("title", "") or "").strip()
-            if not study_title:
-                # Derive title from the agent detail if local metadata has no title.
-                candidate_lines = [
-                    line.strip() for line in detail.splitlines()
-                    if line.strip()
-                    and not re.match(r"^\s*(PI|Principal Investigator)\s*:", line, re.I)
-                ]
-                study_title = candidate_lines[0] if candidate_lines else ""
-
-            study_title = re.sub(r"^\s*Clinical\s+Trial\s*:\s*", "", study_title, flags=re.I)
-            study_title = re.sub(r"^\s*HeLaSync\s*:?\s*", "", study_title, flags=re.I)
-            study_title = re.sub(r"^(?:HeLaSync\s+)+", "", study_title, flags=re.I).strip()
-            # Remove a legacy appended trial identifier if present.
-            study_title = re.sub(r"\s*\((?:NCT|NCTFAKE)[^)]+\)\s*$", "", study_title, flags=re.I).strip()
-
-            detail_parts = []
-            if study_title:
-                detail_parts.append(f"Clinical Trial: {study_title}")
-
-            # Add age to the clinician-facing CDS card from the FHIR Patient.
-            patient_age = calculate_patient_age(patient.get("birthDate"))
-            if patient_age is not None:
-                detail_parts.append(f"Patient Age: {patient_age} years")
-
-            if pi_name:
-                detail_parts.append(f"PI: {pi_name}")
-            card["detail"] = "\n\n".join(detail_parts)
 
             # Do not expose internal extension metadata to the EHR.
             card.pop("extension", None)
