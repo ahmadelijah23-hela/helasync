@@ -3961,7 +3961,7 @@ body {{
     <div class="header">
 
         <div class="brand">
-            HeLaSync Clinical Research
+            Clinical Research
         </div>
 
         <h1 class="page-title">
