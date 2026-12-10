@@ -1,8 +1,6 @@
 import json
-from datetime import date
 from typing import Any, Dict
-from urllib.parse import urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -163,64 +161,6 @@ def find_patient_resource(
         "resourceType": "Patient",
         "id": patient_id,
     }
-
-
-def fetch_full_fhir_patient(
-    fhir_server: str,
-    patient_id: str,
-    timeout: float = 8.0,
-) -> Dict[str, Any] | None:
-    """Fetch a full Patient when CDS prefetch supplies a subsetted resource."""
-    if not fhir_server or not patient_id:
-        return None
-
-    parsed = urlparse(fhir_server.rstrip("/"))
-    # Require HTTPS and a hostname; don't follow arbitrary non-web schemes.
-    if parsed.scheme != "https" or not parsed.hostname:
-        print("Skipping full Patient fetch: fhirServer must be HTTPS.")
-        return None
-
-    patient_url = (
-        fhir_server.rstrip("/")
-        + "/Patient/"
-        + patient_id
-    )
-    req = Request(
-        patient_url,
-        headers={
-            "Accept": "application/fhir+json, application/json",
-            "User-Agent": "HeLaSync-CDS/1.0",
-        },
-        method="GET",
-    )
-    try:
-        with urlopen(req, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-        if (
-            isinstance(payload, dict)
-            and payload.get("resourceType") == "Patient"
-            and str(payload.get("id", "")) == str(patient_id)
-        ):
-            return payload
-        print("FHIR server returned a nonmatching Patient resource.")
-    except Exception as exc:
-        print(f"Full Patient fetch failed: {type(exc).__name__}: {exc}")
-    return None
-
-
-def age_from_birth_date(birth_date: Any) -> int | None:
-    """Calculate completed age from a FHIR YYYY, YYYY-MM, or YYYY-MM-DD date."""
-    if not isinstance(birth_date, str) or not birth_date.strip():
-        return None
-    try:
-        parts = birth_date.split("-")
-        year = int(parts[0])
-        month = int(parts[1]) if len(parts) > 1 else 1
-        day = int(parts[2]) if len(parts) > 2 else 1
-        today = date.today()
-        return today.year - year - ((today.month, today.day) < (month, day))
-    except (ValueError, IndexError):
-        return None
 
 
 def normalize_patient(
@@ -536,39 +476,6 @@ async def helasync_cds(
             prefetch=prefetch,
         )
 
-        # CDS Sandbox may send a SUBSETTED Patient without birthDate.
-        # Fetch the full Patient from the request's FHIR server as fallback.
-        fhir_server = request.get("fhirServer", "")
-        if not patient.get("birthDate"):
-            full_patient = fetch_full_fhir_patient(
-                fhir_server, patient_id
-            )
-            if full_patient and full_patient.get("birthDate"):
-                patient = full_patient
-                patient["id"] = patient_id
-                replaced = False
-                for entry in fhir_bundle.get("entry", []):
-                    resource = _resource_from_entry(entry)
-                    if (
-                        resource
-                        and resource.get("resourceType") == "Patient"
-                        and str(resource.get("id", "")) == str(patient_id)
-                    ):
-                        entry["resource"] = patient
-                        replaced = True
-                        break
-                if not replaced:
-                    fhir_bundle.setdefault("entry", []).append(
-                        {"resource": patient}
-                    )
-                print(
-                    "Retrieved full Patient from FHIR server; "
-                    f"birthDate={patient.get('birthDate')}"
-                )
-
-        patient_age = age_from_birth_date(patient.get("birthDate"))
-        print(f"Resolved patient age for CDS card: {patient_age}")
-
         print("")
         print("Normalized Patient resource:")
         print(json.dumps(patient, indent=2, default=str))
@@ -745,12 +652,48 @@ the final CDS Hooks response.
                 continue
 
             detail = str(card.get("detail", ""))
-            # Add age deterministically after Agent 5 card generation.
-            # Avoid duplicate insertion if the model already included it.
-            if patient_age is not None and "patient age:" not in detail.lower():
-                age_line = f"Patient Age: {patient_age} years"
-                detail = (detail.rstrip() + "\n\n" + age_line).strip()
-                card["detail"] = detail
+
+            # Normalize the clinician-facing synopsis to the agreed format.
+            # Keep the PI line from Agent 5, remove age from the CDS card,
+            # and eliminate repeated legacy HeLaSync prefixes.
+            normalized_detail_lines = []
+            for raw_line in detail.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+
+                # Age belongs in the FHIR/Smart App context, not the CDS card.
+                if line.lower().startswith(("patient age:", "age:")):
+                    continue
+
+                # Normalize title variants such as:
+                # "HeLaSync: HeLaSync Cardiac ..." or
+                # "HeLaSync Cardiac ..." into "Clinical Trial: Cardiac ...".
+                if line.lower().startswith(("helasync:", "clinical trial:")) or line.lower().startswith("helasync "):
+                    title = line
+                    while title.lower().startswith("helasync:"):
+                        title = title.split(":", 1)[1].strip()
+                    while title.lower().startswith("helasync "):
+                        title = title[len("helasync "):].strip()
+                    if title.lower().startswith("clinical trial:"):
+                        title = title.split(":", 1)[1].strip()
+                    line = "Clinical Trial: " + title
+
+                # Collapse duplicate trial-title rows while retaining PI.
+                if line.lower().startswith("clinical trial:"):
+                    if any(x.lower().startswith("clinical trial:") for x in normalized_detail_lines):
+                        continue
+
+                # Suppress only explicit empty/fallback PI values.
+                if line.lower().startswith("pi:") and line.split(":", 1)[1].strip().lower() in {
+                    "", "not listed", "unknown", "n/a", "none"
+                }:
+                    continue
+
+                normalized_detail_lines.append(line)
+
+            detail = "\n".join(normalized_detail_lines)
+            card["detail"] = detail
             extension = card.get("extension", {}) or {}
 
             trial_id = extension.get("helasync_trial_id")
