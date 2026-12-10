@@ -1,6 +1,10 @@
 import json
+import re
+import uuid
 from typing import Any, Dict
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
+
+import httpx
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -126,6 +130,83 @@ def flatten_prefetch(prefetch: Dict[str, Any]) -> list[Dict[str, Any]]:
             resources.append(value)
 
     return resources
+
+
+async def fetch_fhir_bundle(
+    fhir_server: str,
+    patient_id: str,
+) -> Dict[str, Any]:
+    """Fetch a Patient and related clinical resources from a FHIR R4 server.
+
+    CDS Hooks prefetch is preferred when supplied. This fallback is used
+    for Swagger/manual requests that omit prefetch. Only HTTPS FHIR servers
+    are accepted here; production deployments should additionally enforce
+    an administrator-configured host allowlist.
+    """
+    parsed = urlparse((fhir_server or "").strip())
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError("fhirServer must be a valid HTTPS FHIR base URL")
+
+    base = fhir_server.rstrip("/")
+    entries: list[Dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add_resource(resource: Any) -> None:
+        if not isinstance(resource, dict) or not resource.get("resourceType"):
+            return
+        key = (str(resource.get("resourceType")), str(resource.get("id", "")))
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append({"resource": resource})
+
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        # Read the Patient directly. HAPI and standard FHIR servers expose
+        # this as GET /Patient/{logical-id}.
+        try:
+            response = await client.get(f"{base}/Patient/{patient_id}", headers={"Accept": "application/fhir+json"})
+            if response.status_code == 200:
+                payload = response.json()
+                if payload.get("resourceType") == "Patient":
+                    add_resource(payload)
+            else:
+                print(f"FHIR Patient read returned HTTP {response.status_code}.")
+        except Exception as exc:
+            print(f"FHIR Patient read failed: {type(exc).__name__}: {exc}")
+
+        # Fetch related resource types using the FHIR patient search parameter.
+        resource_types = (
+            "Condition",
+            "Observation",
+            "MedicationRequest",
+            "MedicationStatement",
+            "Procedure",
+            "AllergyIntolerance",
+        )
+        for resource_type in resource_types:
+            try:
+                response = await client.get(
+                    f"{base}/{resource_type}",
+                    params={"patient": f"Patient/{patient_id}", "_count": "100"},
+                    headers={"Accept": "application/fhir+json"},
+                )
+                if response.status_code != 200:
+                    print(f"FHIR {resource_type} search returned HTTP {response.status_code}.")
+                    continue
+                payload = response.json()
+                if payload.get("resourceType") == "Bundle":
+                    for entry in payload.get("entry", []):
+                        add_resource(_resource_from_entry(entry))
+                elif payload.get("resourceType") == resource_type:
+                    add_resource(payload)
+            except Exception as exc:
+                print(f"FHIR {resource_type} search failed: {type(exc).__name__}: {exc}")
+
+    return {
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": entries,
+    }
 
 
 def find_patient_resource(
@@ -439,25 +520,29 @@ async def helasync_cds(
         print(f"Prefetch keys: {list(prefetch.keys())}")
 
         # --------------------------------------------------------
-        # 1. Build a single FHIR Bundle from CDS Hooks prefetch.
+        # 1. Build a FHIR Bundle from CDS Hooks prefetch. If prefetch
+        # is absent (common in Swagger tests), retrieve resources from
+        # the request's fhirServer using the patient ID.
         # --------------------------------------------------------
-        entries = []
+        resources = flatten_prefetch(prefetch)
+        entries = [{"resource": r} for r in resources]
+        has_clinical_resources = any(
+            r.get("resourceType") not in {"Patient", "Bundle"}
+            for r in resources
+        )
 
-        for resource in prefetch.values():
-            if resource is None:
-                continue
-
-            if (
-                isinstance(resource, dict)
-                and resource.get("resourceType") == "Bundle"
-            ):
-                for entry in resource.get("entry", []):
-                    if isinstance(entry, dict) and entry.get("resource"):
-                        entries.append({
-                            "resource": entry["resource"]
-                        })
-            elif isinstance(resource, dict):
-                entries.append({"resource": resource})
+        fhir_server = request.get("fhirServer") or request.get("fhir_server")
+        if not has_clinical_resources and fhir_server and patient_id:
+            print("Prefetch has no clinical resources; attempting FHIR server retrieval.")
+            try:
+                fetched_bundle = await fetch_fhir_bundle(
+                    str(fhir_server),
+                    str(patient_id),
+                )
+                entries = fetched_bundle.get("entry", [])
+                print(f"FHIR retrieval returned {len(entries)} resources.")
+            except Exception as fetch_error:
+                print(f"FHIR fallback retrieval failed: {type(fetch_error).__name__}: {fetch_error}")
 
         fhir_bundle = {
             "resourceType": "Bundle",
@@ -568,10 +653,13 @@ the final CDS Hooks response.
         # --------------------------------------------------------
         # 6. ADK session.
         # --------------------------------------------------------
+        # hookInstance is a request correlation identifier and may be reused
+        # by Swagger/client retries; ADK session IDs must be unique.
+        adk_session_id = f"cds-{uuid.uuid4().hex}"
         session = await session_service.create_session(
             app_name=APP_NAME,
             user_id=user_id,
-            session_id=hook_instance,
+            session_id=adk_session_id,
         )
 
         content = types.Content(
@@ -652,49 +740,19 @@ the final CDS Hooks response.
                 continue
 
             detail = str(card.get("detail", ""))
-
-            # Normalize the clinician-facing synopsis to the agreed format.
-            # Keep the PI line from Agent 5, remove age from the CDS card,
-            # and eliminate repeated legacy HeLaSync prefixes.
-            normalized_detail_lines = []
-            for raw_line in detail.splitlines():
-                line = raw_line.strip()
-                if not line:
-                    continue
-
-                # Age belongs in the FHIR/Smart App context, not the CDS card.
-                if line.lower().startswith(("patient age:", "age:")):
-                    continue
-
-                # Normalize title variants such as:
-                # "HeLaSync: HeLaSync Cardiac ..." or
-                # "HeLaSync Cardiac ..." into "Clinical Trial: Cardiac ...".
-                if line.lower().startswith(("helasync:", "clinical trial:")) or line.lower().startswith("helasync "):
-                    title = line
-                    while title.lower().startswith("helasync:"):
-                        title = title.split(":", 1)[1].strip()
-                    while title.lower().startswith("helasync "):
-                        title = title[len("helasync "):].strip()
-                    if title.lower().startswith("clinical trial:"):
-                        title = title.split(":", 1)[1].strip()
-                    line = "Clinical Trial: " + title
-
-                # Collapse duplicate trial-title rows while retaining PI.
-                if line.lower().startswith("clinical trial:"):
-                    if any(x.lower().startswith("clinical trial:") for x in normalized_detail_lines):
-                        continue
-
-                # Suppress only explicit empty/fallback PI values.
-                if line.lower().startswith("pi:") and line.split(":", 1)[1].strip().lower() in {
-                    "", "not listed", "unknown", "n/a", "none"
-                }:
-                    continue
-
-                normalized_detail_lines.append(line)
-
-            detail = "\n".join(normalized_detail_lines)
-            card["detail"] = detail
             extension = card.get("extension", {}) or {}
+
+            # Keep the original card layout: no patient age on the CDS card,
+            # no duplicated HeLaSync prefix, and a consistent Clinical Trial label.
+            detail = re.sub(
+                r"(?im)^\s*(?:HeLaSync\s*:\s*)?Patient Age\s*:\s*[^\n]*\n?", 
+                "", detail
+            )
+            detail = re.sub(r"(?i)^\s*HeLaSync\s*:\s*", "", detail).strip()
+            detail = re.sub(r"(?i)^\s*HeLaSync\s+", "", detail).strip()
+            if detail and not re.match(r"(?i)^Clinical Trial\s*:", detail):
+                detail = "Clinical Trial: " + detail
+            card["detail"] = detail
 
             trial_id = extension.get("helasync_trial_id")
 
