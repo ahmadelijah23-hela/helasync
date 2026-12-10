@@ -2639,7 +2639,6 @@ def render_smart_app(
     {esc(
         trial_info["trial_name"]
     )}
-    | HeLaSync
 </title>
 
 <style>
