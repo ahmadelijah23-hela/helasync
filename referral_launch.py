@@ -1905,6 +1905,15 @@ def render_smart_app(
         "trial_id"
     ]
 
+    # Presentation-only normalization: strip legacy leading markdown/product
+    # branding from the Smart App title, without altering stored trial data.
+    display_trial_name = re.sub(
+        r"^\s*#+\s*", "", safe_text(trial_info.get("trial_name", ""))
+    )
+    display_trial_name = re.sub(
+        r"^(?:HeLaSync\s*:?\s*)+", "", display_trial_name, flags=re.I
+    ).strip()
+
     # Pull the first phone telecom value from the FHIR Patient resource.
     patient_resource = patient_context.get("patient", {}) or {}
     chart_phone = ""
@@ -2639,6 +2648,7 @@ def render_smart_app(
     {esc(
         trial_info["trial_name"]
     )}
+    | HeLaSync
 </title>
 
 <style>
@@ -3961,14 +3971,12 @@ body {{
     <div class="header">
 
         <div class="brand">
-            Clinical Research
+            HeLaSync Clinical Research
         </div>
 
         <h1 class="page-title">
             {esc(
-                trial_info[
-                    "trial_name"
-                ]
+                display_trial_name
             )}
         </h1>
 
